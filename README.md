@@ -1,29 +1,193 @@
 # pgshrink
 
-> Status: early design, not usable yet.
+**How much smaller can your pgvector index get without changing your search results? Measure it on your own data in seconds, then get the SQL.**
 
-Point `pgshrink` at a pgvector column. It samples your vectors, measures how often each compressed layout returns the same nearest neighbors as your current one, and prints what you would save and the SQL to switch. It needs no labels or test queries, and it never writes to your database.
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![pgvector](https://img.shields.io/badge/pgvector-0.7%2B-336791)
 
+![pgshrink demo](docs/demo.gif)
+
+pgvector can store and index vectors as `halfvec` (16-bit), as `bit` via `binary_quantize()`, or truncated with `subvector()`. The docs say to quantize at scale, but they can't tell you how much quality *your* embeddings lose. That depends on your model and your data.
+
+`pgshrink` reads your vector column and tries every layout pgvector supports. For each one it tells you:
+
+- **fidelity**: how often you get the same top-k results as today, with a 95% confidence interval;
+- **index size**: how large the HNSW index would be, from a model fitted on real pgvector indexes;
+- **the SQL**: the index and the query to switch to the smallest layout that keeps your results.
+
+It needs no labels and no test queries, and it **never writes to your database**.
+
+## Example: 171k documents, 1024-dim embeddings
+
+The demo above runs on TREC-COVID embedded with Qwen3-Embedding-0.6B. We then built every recommended index and queried it through real pgvector HNSW to check the predictions ([full method](docs/validation.md)):
+
+| layout | HNSW index | pgshrink fidelity (predicted) | real HNSW fidelity | p50 query |
+|---|---|---|---|---|
+| `vector` (today) | 1338 MB | 100% | 100% | 324 ms\* |
+| `halfvec` | **446 MB** | 100.0% | 98.1% | 2.2 ms |
+| `binary_quantize` + rerank ×10 | **70 MB** | 98.9% | 97.6% | 2.0 ms |
+
+\* The 1.3 GB index did not fit in this server's memory and the compressed ones did. The speedup depends on your hardware and settings, so measure it on yours. The index sizes and fidelity numbers are what pgshrink predicts.
+
+Two things people usually don't expect:
+- **`halfvec` makes the index ~3× smaller, not 2×.** pgvector packs whole rows into 8 KB pages, so a 4 KB `vector` fills a page alone, while three `halfvec` rows fit in one.
+- **Binary + rerank shrinks the index ~19× and keeps ~98% of results.** The rerank reads the original column, so the *table* stays the same size. Only the index, which is what needs to stay in RAM, shrinks.
+
+## Install
+
+```bash
+pip install pgshrink        # or: uv tool install pgshrink
 ```
-$ pgshrink analyze postgresql://localhost/app --table docs --column embedding
 
-layout                      index bytes/vec   same top-10 as today   index RAM (2.1M rows)
-vector (current)                       4096   100%                   8.6 GB
-halfvec                                2048   100.0% [99.9, 100]     4.3 GB
-halfvec, 512 dims                      1024   99.1% [98.8, 99.4]     2.1 GB
-binary + rerank x10                     128   99.3% [99.0, 99.6]     0.27 GB   <- recommended
-binary, no rerank                       128   71.4% [70.2, 72.5]     0.27 GB
+You need Python 3.10+ and network access to your Postgres. Nothing is installed in the database.
+
+## Quick start
+
+```bash
+pgshrink analyze "postgresql://user@host:5432/db" --table documents --column embedding
 ```
-*(illustrative output: the format is still being designed, the numbers are made up)*
 
-## Why
+Pass the password via `PGPASSWORD` or `~/.pgpass` rather than in the URL. pgshrink reads the distance (cosine, inner product or L2) from your existing vector index; if there is none, add `--metric cosine`.
 
-pgvector already supports `halfvec`, `binary_quantize()` and `subvector()`, and the documentation recommends quantizing at scale. What it doesn't tell you is how much quality *your* embeddings lose. That depends on the model and the data, so you have to measure it. `pgshrink` does the measuring:
+To get the full report as JSON (for CI, dashboards or scripts):
 
-- The ground truth is the exact nearest neighbors computed from your current vectors, so you don't need labeled queries.
-- Every number comes with a bootstrap confidence interval.
-- Disk and index RAM are reported separately. Reranking keeps the full-precision column, so it shrinks the index, not the table.
+```bash
+pgshrink analyze "$DATABASE_URL" --table documents --column embedding --json > pgshrink.json
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[(your table)] -->|"200 random rows<br/>as queries"| Q[queries]
+    A -->|"COPY ... BINARY<br/>whole column, streamed"| S[exact search<br/>on current vectors]
+    Q --> S
+    S --> T[true top-k<br/>per query]
+    A --> L["each layout:<br/>halfvec · subvector · binary_quantize<br/>± rerank"]
+    Q --> L
+    L --> C{same top-k<br/>as today?}
+    T --> C
+    C --> R[report + SQL]
+```
+
+1. **Queries.** About 200 random rows from your table serve as queries, and each one is excluded from its own results.
+2. **Ground truth.** pgshrink streams the whole column with `COPY ... (FORMAT BINARY)` (about 700 MB for 171k × 1024 dims, read in ~6 s locally) and computes the exact top-k for every query. It compares against the full table on purpose: a sample would make reranking look better than it is, because 100 candidates cover far more of 5,000 rows than of 1,000,000.
+3. **Layouts.** It reproduces in numpy exactly what pgvector computes (`halfvec` rounding, `subvector` truncation, `binary_quantize` signs, Hamming ranking, reranking on the original vectors). The integration tests check this against a real pgvector.
+4. **Fidelity.** For each layout, it reports the share of the true top-k found in the layout's top-k, averaged over queries, with a bootstrap 95% CI.
+5. **Recommendation.** It recommends the smallest index whose *lower* CI bound reaches `--target` (default 95%).
+
+## Applying the recommendation
+
+pgshrink prints the SQL but never runs it. **Try it on a copy or a replica first.**
+
+**1. Build the new index next to the old one.** `CONCURRENTLY` doesn't block writes.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS documents_embedding_binary1024_idx
+  ON documents USING hnsw ((binary_quantize(embedding)::bit(1024)) bit_hamming_ops);
+```
+
+**2. Change your search query to use the same expression.** The planner only uses an expression index when the query matches it exactly. With reranking, fetch `k × rerank` candidates from the small index, then order them with the original vectors:
+
+```sql
+SET hnsw.ef_search = 100;  -- must be >= the number of candidates
+SELECT * FROM (
+  SELECT * FROM documents
+  ORDER BY binary_quantize(embedding)::bit(1024) <~> binary_quantize($1::vector(1024))::bit(1024)
+  LIMIT 100
+) candidates
+ORDER BY embedding <=> $1::vector(1024)
+LIMIT 10;
+```
+
+In Python (psycopg 3 + pgvector):
+
+```python
+from pgvector.psycopg import register_vector
+
+SEARCH = """
+SELECT id, title FROM (
+  SELECT id, title, embedding FROM documents
+  ORDER BY binary_quantize(embedding)::bit(1024) <~> binary_quantize(%(q)s::vector(1024))::bit(1024)
+  LIMIT 100
+) c ORDER BY embedding <=> %(q)s::vector(1024) LIMIT 10
+"""
+
+register_vector(conn)
+with conn.transaction():
+    conn.execute("SET LOCAL hnsw.ef_search = 100")
+    rows = conn.execute(SEARCH, {"q": query_embedding}).fetchall()
+```
+
+In Node.js (`pg` + `pgvector`):
+
+```js
+import pgvector from 'pgvector/pg';
+
+const SEARCH = `
+SELECT id, title FROM (
+  SELECT id, title, embedding FROM documents
+  ORDER BY binary_quantize(embedding)::bit(1024) <~> binary_quantize($1::vector(1024))::bit(1024)
+  LIMIT 100
+) c ORDER BY embedding <=> $1::vector(1024) LIMIT 10`;
+
+await client.query('BEGIN');
+await client.query('SET LOCAL hnsw.ef_search = 100');
+const { rows } = await client.query(SEARCH, [pgvector.toSql(queryEmbedding)]);
+await client.query('COMMIT');
+```
+
+**3. Check it on your traffic.** Run `EXPLAIN` on the new query and look for the new index. Then compare results against the old query for a sample of real searches.
+
+**4. Drop the old index** once the new queries are live, to free its memory. To roll back, switch the query back; the old index is untouched until you drop it.
+
+## Options
+
+| option | default | meaning |
+|---|---|---|
+| `--table` | required | table name, optionally `schema.table` |
+| `--column` | required | a `vector(n)` column |
+| `--metric` | from the index | `cosine`, `ip` or `l2` |
+| `--k` | 10 | top-k to compare |
+| `--queries` | 200 | random rows used as queries |
+| `--target` | 0.95 | minimum lower 95% bound of fidelity for a recommendation |
+| `--max-rows` | 2,000,000 | rows scanned; above this a random subset is used (reported) |
+| `--seed` | 0 | same seed, same queries and same results |
+| `--json` | off | machine-readable report |
+
+## Safety
+
+- Every transaction is opened with `default_transaction_read_only = on`, and a test checks that writes fail.
+- It reads the vector column and `ctid`, plus catalog metadata: column type, row estimate, index names and sizes. It reads no other columns.
+- It writes nothing to disk and never logs the connection string.
+- `statement_timeout` defaults to 5 minutes.
+- On a managed database, scanning the column costs one sequential read of it. Run it against a replica if you can.
+
+## What it does not tell you
+
+- **Fidelity is not retrieval quality.** It measures "same results as today". If today's results are wrong, they stay wrong. That is also why it needs no labels.
+- **The queries are your stored rows.** If your model embeds queries differently from documents (e5's `query:` prefix, instruction prompts), real queries may behave a little differently.
+- **HNSW adds its own approximation** on top of compression: about −1 to −2 points in our validation. Raise `hnsw.ef_search` if you need it back.
+- **Truncation (`subvector`) only makes sense for Matryoshka-trained models.** pgshrink measures it either way, and a large drop is the signal that your model isn't one.
+- **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes (`m = 16`, within 3%). Other `m` values or index types (IVFFlat) are less precise.
+- For now it supports `vector(n)` columns on pgvector 0.7+ (needed for `halfvec` and `binary_quantize`).
+
+## Development
+
+```bash
+git clone <this repo> && cd pgshrink
+uv sync
+uv run pytest                                  # unit tests
+
+docker run -d --name pgshrink-test -e POSTGRES_PASSWORD=pg -p 55432:5432 pgvector/pgvector:pg17
+PGSHRINK_TEST_DSN=postgresql://postgres:pg@localhost:55432/postgres uv run pytest   # + integration tests
+```
+
+The integration tests run every printed SQL statement against a real pgvector. They check that it returns the neighbors that pgshrink's numpy model predicts, and that the connection really is read-only.
+
+Issues and pull requests are welcome, especially reports of how the numbers compare with your production results.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)
