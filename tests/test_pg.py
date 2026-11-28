@@ -1,0 +1,72 @@
+"""Integration tests against a real pgvector. Run with:
+
+    docker run -d --name pgshrink-test -e POSTGRES_PASSWORD=pg -p 55432:5432 pgvector/pgvector:pg17
+    PGSHRINK_TEST_DSN=postgresql://postgres:pg@localhost:55432/postgres uv run pytest
+"""
+import argparse
+import os
+
+import numpy as np
+import psycopg
+import pytest
+from pgvector.psycopg import register_vector
+from test_measure import data
+
+from pgshrink import cli, measure, sql
+
+DSN = os.environ.get("PGSHRINK_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN, reason="PGSHRINK_TEST_DSN not set")
+
+
+@pytest.fixture(scope="module")
+def table():
+    D, _ = data(n=3000, q=0, d=256)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        register_vector(c)
+        c.execute("DROP TABLE IF EXISTS docs")
+        c.execute("CREATE TABLE docs (id bigint PRIMARY KEY, embedding vector(256))")
+        with c.cursor().copy("COPY docs (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int8", "vector"])
+            for i, v in enumerate(D):
+                cp.write_row((i, v))
+        c.execute("CREATE INDEX ON docs USING hnsw (embedding vector_cosine_ops)")
+        c.execute("ANALYZE docs")
+    return D
+
+
+def test_analyze_end_to_end(table):
+    r = cli.analyze(argparse.Namespace(dsn=DSN, table="docs", column="embedding", metric=None, max_rows=2_000_000,
+                                       queries=200, k=10, target=0.95, seed=0))
+    assert r["metric"] == "cosine" and r["dims"] == 256 and r["rows"] == 3000
+    assert r["scanned"] == 3000 and r["full_scan"]
+    assert r["current"]["index_bytes"] > 0
+    names = [o["layout"] for o in r["layouts"]]
+    assert "halfvec" in names and "binary + rerank x10" in names
+    assert r["recommended"] in names and "CREATE INDEX CONCURRENTLY" in r["sql"]
+
+
+def test_read_only(table):
+    with cli.db.connect(DSN) as c, pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        c.execute("CREATE TABLE should_fail (x int)")
+
+
+@pytest.mark.parametrize("lay", [lay for lay in measure.layouts(256)], ids=lambda lay: lay.name)
+def test_generated_sql_runs_and_matches_numpy(table, lay):
+    """The printed SQL is valid, and pgvector returns what measure.py predicts (exact scan, index disabled)."""
+    D = table
+    stmts = sql.migration("public", "docs", "embedding", lay, 256, "cosine", k=10)
+    create = next(s for s in stmts.split("\n") if s.startswith("CREATE INDEX")).replace(" CONCURRENTLY", "")  # CONCURRENTLY is fine, but slower in a test
+    query = "\n".join(l for l in stmts.split("\n") if not l.startswith(("--", "CREATE", "SET")) and l.strip())
+    query = query.replace("SELECT * FROM", "SELECT id FROM", 1)
+    qv = D[:5]
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        c.execute(create)
+        c.execute("SET enable_indexscan = off")  # exact scan: compare the math, not HNSW recall
+        got = [[r[0] for r in c.execute(query.replace("$1", "%s"), (v,) * query.count("$1")).fetchall()] for v in qv]
+    _, pred, _ = measure.neighbors([(np.arange(len(D)), D)], qv, metric="cosine", k=10)
+    want = pred[lay]
+    overlap = np.mean([len(set(g) & set(w)) / 10 for g, w in zip(got, want)])
+    # hamming ties are broken differently by pgvector; everything else must match
+    assert overlap >= (0.9 if lay.kind == "binary" else 0.98), overlap
