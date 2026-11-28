@@ -76,3 +76,12 @@ def test_rerank_is_harder_on_more_rows():
     D, Q = data(n=20000)
     small, full = run(D[:2000], Q), run(D, Q)
     assert full["binary + rerank x4"]["fidelity"] < small["binary + rerank x4"]["fidelity"]
+
+
+def test_custom_rerank_factors():
+    names = [lay.name for lay in measure.layouts(256, reranks=(20, 40))]
+    assert "binary + rerank x40" in names and "binary + rerank x10" not in names
+    assert "binary, no rerank" in names and "binary 128 dims + rerank x40" in names
+    D, Q = data()
+    rows = run(D, Q, reranks=(20,))
+    assert rows["binary + rerank x20"]["fidelity"] >= rows["binary, no rerank"]["fidelity"]

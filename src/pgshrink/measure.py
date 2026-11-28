@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 METRICS = ("cosine", "ip", "l2")
-RERANKS = (1, 4, 10)
+RERANKS = (4, 10)  # default oversampling factors; "no rerank" (1) is always measured
 
 
 @dataclass(frozen=True)
@@ -30,10 +30,11 @@ def truncations(dim: int) -> list[int]:
     return [m for m in (dim // 2, dim // 4) if m >= 64]
 
 
-def layouts(dim: int) -> list[Layout]:
+def layouts(dim: int, reranks=RERANKS) -> list[Layout]:
     out = [Layout("halfvec", "halfvec", dim)] + [Layout(f"halfvec, {m} dims", "halfvec", m) for m in truncations(dim)]
-    out += [Layout("binary" + (f" + rerank x{o}" if o > 1 else ", no rerank"), "binary", dim, o) for o in RERANKS]
-    out += [Layout(f"binary {m} dims + rerank x10", "binary", m, 10) for m in truncations(dim)]
+    rr = sorted({1, *reranks})
+    out += [Layout("binary" + (f" + rerank x{o}" if o > 1 else ", no rerank"), "binary", dim, o) for o in rr]
+    out += [Layout(f"binary {m} dims + rerank x{rr[-1]}", "binary", m, rr[-1]) for m in truncations(dim) if rr[-1] > 1]
     return out
 
 
@@ -83,7 +84,7 @@ class Running:
             self.x = np.take_along_axis(x, sel, 1)
 
 
-def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10):
+def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10, reranks=RERANKS):
     """chunks: iterable of (row_keys int64[n], D float32[n, d]); rows whose key equals a query's key are skipped
     for that query (a query must not find itself). Row ids are positions in the stream.
     Returns (exact top-k ids, {layout: top-k ids}, rows scanned)."""
@@ -92,7 +93,7 @@ def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10):
     q_keys = np.full(len(Q), -1, np.int64) if q_keys is None else np.asarray(q_keys, np.int64)
     exact = Running(len(Q), k)
     half = {m: Running(len(Q), k) for m in [dim, *truncations(dim)]}
-    cmax = k * max(RERANKS)
+    cmax = k * max(1, *reranks)
     binary = {m: Running(len(Q), cmax) for m in [dim, *truncations(dim)]}
     Qh = {m: _f16(Q[:, :m]) for m in half}
     Qb = {m: _bits(Q[:, :m]) for m in binary}
@@ -111,7 +112,7 @@ def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10):
             r.add(np.where(self_hit, -np.inf, hb), ids, Se)
         seen += len(D)
     got = {}
-    for lay in layouts(dim):
+    for lay in layouts(dim, reranks):
         if lay.kind == "halfvec":
             got[lay] = half[lay.dims].i
         else:
@@ -121,9 +122,9 @@ def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10):
     return exact.i, got, seen
 
 
-def evaluate(chunks, Q, q_keys=None, metric="cosine", k=10, seed=0):
+def evaluate(chunks, Q, q_keys=None, metric="cosine", k=10, seed=0, reranks=RERANKS):
     """One row per layout (fidelity mean and 95% CI) and the number of rows scanned."""
-    truth, got, seen = neighbors(chunks, Q, q_keys, metric, k)
+    truth, got, seen = neighbors(chunks, Q, q_keys, metric, k, reranks)
     rows = []
     for lay, ids in got.items():
         f = fidelity(truth, ids)

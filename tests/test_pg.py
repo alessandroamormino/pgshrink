@@ -37,13 +37,17 @@ def table():
 
 def test_analyze_end_to_end(table):
     r = cli.analyze(argparse.Namespace(dsn=DSN, table="docs", column="embedding", metric=None, max_rows=2_000_000,
-                                       queries=200, k=10, target=0.95, seed=0))
+                                       queries=200, k=10, target=0.95, seed=0,
+                                       rerank=(4, 10)))
     assert r["metric"] == "cosine" and r["dims"] == 256 and r["rows"] == 3000
     assert r["scanned"] == 3000 and r["full_scan"]
     assert r["current"]["index_bytes"] > 0
     names = [o["layout"] for o in r["layouts"]]
     assert "halfvec" in names and "binary + rerank x10" in names
     assert r["recommended"] in names and "CREATE INDEX CONCURRENTLY" in r["sql"]
+    # a 3k-row index fits in the default 128 MB shared_buffers: shrinking it is not worth doing yet
+    assert r["verdict"]["level"] == "not needed now" and r["verdict"]["current_index_measured"]
+    assert r["memory"]["shared_buffers"] > 0
 
 
 def test_read_only(table):

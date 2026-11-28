@@ -19,6 +19,8 @@ class Column:
     rows: int
     indexes: list  # [{"name", "method", "opclass", "bytes", "m"}]
     table_bytes: int
+    shared_buffers: int  # bytes, from the server settings
+    effective_cache_size: int  # bytes: the admin's estimate of memory available for caching (a setting, not measured RAM)
 
     @property
     def metric(self):
@@ -70,7 +72,10 @@ def inspect(conn, table: str, column: str) -> Column:
             (ident, column),
         )
         indexes = [dict(zip(("name", "method", "opclass", "bytes", "m"), r)) for r in cur.fetchall()]
-    return Column(schema, name, column, int(m.group(1)), int(rows), indexes, int(table_bytes))
+        cur.execute("SELECT pg_size_bytes(current_setting('shared_buffers')), "
+                    "pg_size_bytes(current_setting('effective_cache_size'))")
+        sb, ecs = cur.fetchone()
+    return Column(schema, name, column, int(m.group(1)), int(rows), indexes, int(table_bytes), int(sb), int(ecs))
 
 
 def _key(ctid: str) -> int:

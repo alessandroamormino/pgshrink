@@ -2,6 +2,7 @@
 import argparse
 import json
 import sys
+import textwrap
 import time
 
 from . import __version__, db, measure, sql
@@ -15,6 +16,35 @@ def hnsw_index_bytes(rows: int, value_bytes: int, m: int = 16) -> int:
     fills a page alone, so halfvec shrinks the index ~3x, not 2x."""
     per_page = max(1, PAGE_FREE // (value_bytes + 98 + 12 * m))
     return -(-rows // per_page) * PAGE
+
+
+def pick(ok: list) -> dict | None:
+    """Among layouts that pass, sizes within 25% of the smallest count as equal: then less rerank work wins,
+    then the higher lower bound. Avoids trading fidelity and 2x rerank cost for a few MB."""
+    if not ok:
+        return None
+    floor = min(o["index_bytes_est"] for o in ok)
+    near = [o for o in ok if o["index_bytes_est"] <= floor * 1.25]
+    return min(near, key=lambda o: (o["rerank"], -o["ci95"][0], o["index_bytes_est"]))
+
+
+def verdict(current_index: int, best_index: int, shared_buffers: int, cache: int) -> dict:
+    """Is shrinking worth it now? Based on whether today's index already fits in the memory Postgres can use."""
+    headroom = current_index / max(best_index, 1)
+    if current_index <= shared_buffers:
+        level, why = "not needed now", (
+            f"Your current index ({human(current_index)}) already fits in shared_buffers ({human(shared_buffers)}): "
+            "searches are served from memory, so a smaller index won't make them noticeably faster.")
+    elif current_index <= cache:
+        level, why = "optional", (
+            f"Your current index ({human(current_index)}) is larger than shared_buffers ({human(shared_buffers)}) but "
+            f"within effective_cache_size ({human(cache)}, a setting your admin chose, not measured RAM): the OS may "
+            "already cache it. Shrinking frees memory and keeps searches fast as the table grows.")
+    else:
+        level, why = "recommended", (
+            f"Your current index ({human(current_index)}) is larger than effective_cache_size ({human(cache)}): "
+            "searches likely read pages from disk. An index that fits in memory can make them much faster.")
+    return {"level": level, "why": why, "headroom": round(headroom, 1)}
 
 
 def human(b):
@@ -32,7 +62,8 @@ def analyze(a):
         if metric is None:
             raise SystemExit("no single vector index tells the distance: pass --metric cosine|ip|l2")
         q_keys, Q = db.queries(conn, col, a.queries, a.seed)
-        rows, scanned = measure.evaluate(db.stream(conn, col, a.max_rows, a.seed), Q, q_keys, metric, a.k, a.seed)
+        rows, scanned = measure.evaluate(db.stream(conn, col, a.max_rows, a.seed), Q, q_keys, metric, a.k, a.seed,
+                                         a.rerank)
 
     current = 8 + 4 * col.dims
     hnsw = [i for i in col.indexes if i["method"] == "hnsw"]
@@ -48,7 +79,7 @@ def analyze(a):
             "needs_full_column": lay.rerank > 1,
         })
     ok = [o for o in out if o["ci95"][0] >= a.target]
-    best = min(ok, key=lambda o: (o["index_bytes_est"], o["rerank"])) if ok else None
+    best = pick(ok)
     report = {
         "pgshrink": __version__,
         "column": f"{col.schema}.{col.table}.{col.column}", "dims": col.dims, "rows": col.rows, "metric": metric,
@@ -56,9 +87,14 @@ def analyze(a):
         "current": {"bytes_per_value": current, "index_bytes": hnsw[0]["bytes"] if hnsw else None,
                     "table_bytes": col.table_bytes, "indexes": col.indexes},
         "layouts": out, "recommended": best["layout"] if best else None,
+        "memory": {"shared_buffers": col.shared_buffers, "effective_cache_size": col.effective_cache_size},
         "seconds": round(time.time() - t0, 1),
     }
     if best:
+        current_index = hnsw[0]["bytes"] if hnsw else hnsw_index_bytes(col.rows, current, m)
+        report["verdict"] = verdict(current_index, best["index_bytes_est"], col.shared_buffers, col.effective_cache_size)
+        report["verdict"]["current_index_bytes"] = current_index
+        report["verdict"]["current_index_measured"] = bool(hnsw)
         lay = next(r["layout"] for r in rows if r["layout"].name == best["layout"])
         report["sql"] = sql.migration(col.schema, col.table, col.column, lay, col.dims, metric, a.k)
     return report
@@ -72,23 +108,32 @@ def print_report(r, out=sys.stdout):
     if not r["full_scan"]:
         w(f"note: only {r['scanned']:,} of {r['rows']:,} rows were scanned (--max-rows); rerank results are optimistic\n")
     w("\n")
-    head = f"{'layout':<30}{'bytes/vec':>10}  {'index size (est.)':>18}  {'same top-' + str(r['k']) + ' as today':>22}\n"
+    head = f"{'layout':<30}{'bytes/vec':>10}  {'index size (est.)':>18}  {'same top-' + str(r['k']) + ' as today':>24}\n"
     w(head)
     idx = human(cur["index_bytes"]) if cur["index_bytes"] else "no HNSW index"
-    w(f"{'vector (current)':<30}{cur['bytes_per_value']:>10}  {idx:>18}  {'100%':>22}\n")
+    w(f"{'vector (current)':<30}{cur['bytes_per_value']:>10}  {idx:>18}  {'100%':>24}\n")
     for o in r["layouts"]:
         lo, hi = o["ci95"]
         mark = "  <- recommended" if o["layout"] == r["recommended"] else ""
         fid = f"{o['fidelity']:.1%} [{lo:.1%}, {hi:.1%}]"
-        w(f"{o['layout']:<30}{o['bytes_per_value']:>10}  {human(o['index_bytes_est']):>18}  {fid:>22}{mark}\n")
+        w(f"{o['layout']:<30}{o['bytes_per_value']:>10}  {human(o['index_bytes_est']):>18}  {fid:>24}{mark}\n")
     w("\n")
     if not r["recommended"]:
         w(f"No layout keeps the lower 95% bound above {r['target']:.0%}: keep the current index.\n")
         return
-    w(f"Recommended: {r['recommended']} (smallest index whose 95% lower bound is >= {r['target']:.0%}).\n")
-    if any(o["layout"] == r["recommended"] and o["needs_full_column"] for o in r["layouts"]):
-        w("Rerank reads the original column: the index shrinks, the table does not.\n")
-    w("\n" + r["sql"] + "\n")
+    best = next(o for o in r["layouts"] if o["layout"] == r["recommended"])
+    v = r["verdict"]
+    w(f"Recommended layout: {r['recommended']} (lower 95% bound >= {r['target']:.0%}, near-smallest index, least rerank work).\n")
+    w(f"Headroom: the index can be {v['headroom']:g}x smaller "
+      f"({human(v['current_index_bytes'])} -> {human(best['index_bytes_est'])}) and keep these results.\n\n")
+    w(f"Verdict: {v['level'].upper()}\n")
+    for line in textwrap.wrap(v["why"], 100):
+        w(f"  {line}\n")
+    if best["needs_full_column"]:
+        w("  Rerank reads the original column: the index shrinks, the table does not.\n")
+        w("  Rerank gets harder as the table grows (the same candidates cover fewer rows): re-run pgshrink\n"
+          "  when the table has grown a few times.\n")
+    w("\n" + ("-- For later, when the index outgrows memory:\n" if v["level"] == "not needed now" else "") + r["sql"] + "\n")
 
 
 def main(argv=None):
@@ -105,6 +150,8 @@ def main(argv=None):
                     help="scan at most this many rows; bigger tables use a random subset (default 2,000,000)")
     an.add_argument("--k", type=int, default=10, help="top-k to compare (default 10)")
     an.add_argument("--target", type=float, default=0.95, help="minimum lower 95%% bound of fidelity (default 0.95)")
+    an.add_argument("--rerank", type=lambda v: tuple(int(x) for x in v.split(",")), default=measure.RERANKS,
+                    help="rerank oversampling factors to try, comma-separated (default 4,10); try 20,40 on millions of rows")
     an.add_argument("--seed", type=int, default=0)
     an.add_argument("--json", action="store_true", help="print the full report as JSON")
     a = p.parse_args(argv)
