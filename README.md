@@ -2,6 +2,7 @@
 
 **How much smaller can your pgvector index get without changing your search results? Measure it on your own data in seconds, then get the SQL.**
 
+[![CI](https://github.com/alessandroamormino/pgshrink/actions/workflows/ci.yml/badge.svg)](https://github.com/alessandroamormino/pgshrink/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![pgvector](https://img.shields.io/badge/pgvector-0.7%2B-336791)
@@ -176,7 +177,7 @@ await client.query('COMMIT');
 ## Development
 
 ```bash
-git clone <this repo> && cd pgshrink
+git clone https://github.com/alessandroamormino/pgshrink && cd pgshrink
 uv sync
 uv run pytest                                  # unit tests
 
