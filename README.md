@@ -16,7 +16,8 @@ pgvector can store and index vectors as `halfvec` (16-bit), as `bit` via `binary
 
 - **fidelity**: how often you get the same top-k results as today, with a 95% confidence interval;
 - **index size**: how large the HNSW index would be, from a model fitted on real pgvector indexes;
-- **the SQL**: the index and the query to switch to the smallest layout that keeps your results.
+- **a verdict**: whether shrinking is worth doing *now*, based on whether today's index already fits in the memory Postgres uses, plus how much smaller the index could get;
+- **the SQL**: the index and the query to switch to the recommended layout.
 
 It needs no labels and no test queries, and it **never writes to your database**.
 
@@ -77,7 +78,16 @@ flowchart LR
 2. **Ground truth.** pgshrink streams the whole column with `COPY ... (FORMAT BINARY)` (about 700 MB for 171k × 1024 dims, read in ~6 s locally) and computes the exact top-k for every query. It compares against the full table on purpose: a sample would make reranking look better than it is, because 100 candidates cover far more of 5,000 rows than of 1,000,000.
 3. **Layouts.** It reproduces in numpy exactly what pgvector computes (`halfvec` rounding, `subvector` truncation, `binary_quantize` signs, Hamming ranking, reranking on the original vectors). The integration tests check this against a real pgvector.
 4. **Fidelity.** For each layout, it reports the share of the true top-k found in the layout's top-k, averaged over queries, with a bootstrap 95% CI.
-5. **Recommendation.** It recommends the smallest index whose *lower* CI bound reaches `--target` (default 95%).
+5. **Recommendation.** Among the layouts whose *lower* CI bound reaches `--target` (default 95%), sizes within 25% of the smallest count as equal, and the one with the least rerank work wins. This avoids trading fidelity and twice the rerank cost for a few MB.
+6. **Verdict.** It compares today's index with the server's `shared_buffers` and `effective_cache_size`:
+
+| verdict | when | what it means |
+|---|---|---|
+| `NOT NEEDED NOW` | index ≤ `shared_buffers` | searches already run from memory; a smaller index saves RAM but won't make them noticeably faster. The SQL is printed for later. |
+| `OPTIONAL` | index ≤ `effective_cache_size` | the OS may already cache it; shrinking frees memory and keeps searches fast as the table grows |
+| `RECOMMENDED` | index > `effective_cache_size` | searches likely read from disk; an index that fits in memory can make them much faster |
+
+`effective_cache_size` is a setting your admin chose, not measured RAM, so read the verdict together with what you know about your server.
 
 ## Applying the recommendation
 
@@ -154,7 +164,8 @@ await client.query('COMMIT');
 | `--k` | 10 | top-k to compare |
 | `--queries` | 200 | random rows used as queries |
 | `--target` | 0.95 | minimum lower 95% bound of fidelity for a recommendation |
-| `--max-rows` | 2,000,000 | rows scanned; above this a random subset is used (reported) |
+| `--max-rows` | 2,000,000 | rows scanned; above this a random subset is used (reported). Raise it for bigger tables |
+| `--rerank` | 4,10 | rerank oversampling factors to try, e.g. `--rerank 10,20,40` on millions of rows |
 | `--seed` | 0 | same seed, same queries and same results |
 | `--json` | off | machine-readable report |
 
@@ -168,6 +179,7 @@ await client.query('COMMIT');
 
 ## What it does not tell you
 
+- **Rerank gets harder as the table grows.** The same number of candidates covers a smaller share of the rows, so re-run pgshrink when the table has grown a few times.
 - **Fidelity is not retrieval quality.** It measures "same results as today". If today's results are wrong, they stay wrong. That is also why it needs no labels.
 - **The queries are your stored rows.** If your model embeds queries differently from documents (e5's `query:` prefix, instruction prompts), real queries may behave a little differently.
 - **HNSW adds its own approximation** on top of compression: about −1 to −2 points in our validation. Raise `hnsw.ef_search` if you need it back.
