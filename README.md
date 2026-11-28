@@ -3,6 +3,7 @@
 **How much smaller can your pgvector index get without changing your search results? Measure it on your own data in seconds, then get the SQL.**
 
 [![CI](https://github.com/alessandroamormino/pgshrink/actions/workflows/ci.yml/badge.svg)](https://github.com/alessandroamormino/pgshrink/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/pgshrink.svg)](https://pypi.org/project/pgshrink/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![pgvector](https://img.shields.io/badge/pgvector-0.7%2B-336791)
