@@ -1,6 +1,6 @@
 [project]
 name = "pgshrink"
-version = "0.0.1"
+version = "0.1.0"
 description = "Measure how much smaller your pgvector embeddings can get on your own data, and get the SQL to do it."
 readme = "README.md"
 license = "Apache-2.0"
