@@ -1,0 +1,25 @@
+[project]
+name = "pgshrink"
+version = "0.0.1"
+description = "Measure how much smaller your pgvector embeddings can get on your own data, and get the SQL to do it."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "psycopg[binary]>=3.2",
+    "pgvector>=0.4",
+]
+
+[project.scripts]
+pgshrink = "pgshrink.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 120
