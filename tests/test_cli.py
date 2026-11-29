@@ -39,3 +39,10 @@ def test_migration_keeps_m_and_iterative_scan():
     assert "WITH (m = 32);" in s and "SET hnsw.iterative_scan = relaxed_order;" in s
     s = sql.migration("public", "docs", "embedding", lay, 1024, "cosine", iterative=False)
     assert "WITH (m" not in s and "\nSET hnsw.iterative_scan" not in s
+
+
+def test_rows_fitting_is_the_inverse_of_the_size_model():
+    for value_bytes, m in [(4104, 16), (2056, 16), (136, 16), (136, 32)]:
+        n = cli.rows_fitting(1024 * MB, value_bytes, m)
+        assert cli.hnsw_index_bytes(n, value_bytes, m) <= 1024 * MB < cli.hnsw_index_bytes(n + 1, value_bytes, m)
+    assert cli.rows_fitting(1024 * MB, 136) > 15 * cli.rows_fitting(1024 * MB, 4104)  # binary grows ~19x further

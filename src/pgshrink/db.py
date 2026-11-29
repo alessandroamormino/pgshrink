@@ -64,9 +64,15 @@ def inspect(conn, table: str, column: str) -> Column:
         cur.execute("SELECT GREATEST(reltuples, 0)::bigint, pg_table_size(to_regclass(%s)) FROM pg_class WHERE oid = to_regclass(%s)",
                     (ident, ident))
         rows, table_bytes = cur.fetchone()
+        # rows with a NULL vector are not indexed: count only rows that have one
         if rows == 0:  # never analyzed: count once
-            cur.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(schema, name)))
+            cur.execute(sql.SQL("SELECT count({}) FROM {}").format(sql.Identifier(column), sql.Identifier(schema, name)))
             rows = cur.fetchone()[0]
+        else:
+            cur.execute("SELECT null_frac FROM pg_stats WHERE schemaname = %s AND tablename = %s AND attname = %s "
+                        "ORDER BY inherited LIMIT 1", (schema, name, column))
+            nf = cur.fetchone()
+            rows = round(rows * (1 - nf[0])) if nf else rows
         cur.execute(
             "SELECT i.relname, am.amname, opc.opcname, pg_relation_size(i.oid), "
             "COALESCE((SELECT split_part(o, '=', 2)::int FROM unnest(i.reloptions) o WHERE o LIKE 'm=%%'), 16) "

@@ -89,6 +89,8 @@ flowchart LR
 
 `effective_cache_size` is a setting your admin chose, not measured RAM, so read the verdict together with what you know about your server.
 
+The verdict also says **how many rows each index can grow to** before it outgrows `shared_buffers` and `effective_cache_size`. For TREC-COVID, today's index stops fitting in `effective_cache_size` at ~524k rows, while the binary one fits up to ~10M. This counts index size only: rerank fidelity drops as the table grows, so re-run pgshrink when you get close.
+
 ## Applying the recommendation
 
 pgshrink prints the SQL but never runs it. **Try it on a copy or a replica first.**

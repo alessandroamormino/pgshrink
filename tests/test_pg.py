@@ -50,6 +50,26 @@ def test_analyze_end_to_end(table):
     assert r["memory"]["shared_buffers"] > 0
 
 
+def test_null_vectors_are_not_counted():
+    """Rows without a vector aren't in the index: counting them made halfvec look bigger than today's index."""
+    D, _ = data(n=2000, q=0, d=256)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        c.execute("DROP TABLE IF EXISTS docs_nulls")
+        c.execute("CREATE TABLE docs_nulls (id bigint PRIMARY KEY, embedding vector(256))")
+        with c.cursor().copy("COPY docs_nulls (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int8", "vector"])
+            for i, v in enumerate(D):
+                cp.write_row((i, v if i % 2 else None))
+        c.execute("CREATE INDEX ON docs_nulls USING hnsw (embedding vector_cosine_ops)")
+        c.execute("ANALYZE docs_nulls")
+    r = cli.analyze(argparse.Namespace(dsn=DSN, table="docs_nulls", column="embedding", metric=None,
+                                       max_rows=2_000_000, queries=200, k=10, target=0.95, seed=0, rerank=(4, 10)))
+    assert r["rows"] == 1000 and r["scanned"] == 1000 and r["full_scan"]
+    est = cli.hnsw_index_bytes(r["rows"], r["current"]["bytes_per_value"])
+    assert abs(est / r["current"]["index_bytes"] - 1) < 0.05
+
+
 def test_read_only(table):
     with cli.db.connect(DSN) as c, pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
         c.execute("CREATE TABLE should_fail (x int)")

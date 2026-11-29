@@ -15,8 +15,16 @@ def hnsw_index_bytes(rows: int, value_bytes: int, m: int = 16) -> int:
     of tuple headers and layer-0 links. Fitted on real indexes (171k x 1024 dims, m=16, within 3%; checked at m=8..32
     within 2%): a 4 KB vector
     fills a page alone, so halfvec shrinks the index ~3x, not 2x."""
-    per_page = max(1, PAGE_FREE // (value_bytes + 98 + 12 * m))
-    return -(-rows // per_page) * PAGE
+    return -(-rows // rows_per_page(value_bytes, m)) * PAGE
+
+
+def rows_per_page(value_bytes: int, m: int = 16) -> int:
+    return max(1, PAGE_FREE // (value_bytes + 98 + 12 * m))
+
+
+def rows_fitting(limit_bytes: int, value_bytes: int, m: int = 16) -> int:
+    """Most rows whose estimated HNSW index stays within limit_bytes. Size only: rerank fidelity drops as rows grow."""
+    return limit_bytes // PAGE * rows_per_page(value_bytes, m)
 
 
 def pick(ok: list) -> dict | None:
@@ -46,6 +54,13 @@ def verdict(current_index: int, best_index: int, shared_buffers: int, cache: int
             f"Your current index ({human(current_index)}) is larger than effective_cache_size ({human(cache)}): "
             "searches likely read pages from disk. An index that fits in memory can make them much faster.")
     return {"level": level, "why": why, "headroom": round(headroom, 1)}
+
+
+def count(n):
+    for div, unit in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if n >= div:
+            return f"{n / div:.1f}{unit}"
+    return str(n)
 
 
 def human(b):
@@ -96,6 +111,10 @@ def analyze(a):
         report["verdict"] = verdict(current_index, best["index_bytes_est"], col.shared_buffers, col.effective_cache_size)
         report["verdict"]["current_index_bytes"] = current_index
         report["verdict"]["current_index_measured"] = bool(hnsw)
+        report["verdict"]["fits_up_to_rows"] = {
+            name: {"shared_buffers": rows_fitting(col.shared_buffers, vb, m),
+                   "effective_cache_size": rows_fitting(col.effective_cache_size, vb, m)}
+            for name, vb in (("current", current), ("recommended", best["bytes_per_value"]))}
         lay = next(r["layout"] for r in rows if r["layout"].name == best["layout"])
         report["sql"] = sql.migration(col.schema, col.table, col.column, lay, col.dims, metric, a.k, m,
                                       col.iterative_scan)
@@ -105,7 +124,7 @@ def analyze(a):
 def print_report(r, out=sys.stdout):
     w = out.write
     cur = r["current"]
-    w(f"\n{r['column']}  vector({r['dims']}), {r['rows']:,} rows, {r['metric']} distance\n")
+    w(f"\n{r['column']}  vector({r['dims']}), {r['rows']:,} rows with a vector, {r['metric']} distance\n")
     w(f"{r['queries']} sampled queries vs exact search over {r['scanned']:,} rows, top-{r['k']}  ({r['seconds']} s)\n")
     if not r["full_scan"]:
         w(f"note: only {r['scanned']:,} of {r['rows']:,} rows were scanned (--max-rows); rerank results are optimistic\n")
@@ -130,6 +149,13 @@ def print_report(r, out=sys.stdout):
       f"({human(v['current_index_bytes'])} -> {human(best['index_bytes_est'])}) and keep these results.\n\n")
     w(f"Verdict: {v['level'].upper()}\n")
     for line in textwrap.wrap(v["why"], 100):
+        w(f"  {line}\n")
+    f = v["fits_up_to_rows"]
+    grow = (f"Room to grow (index size only): today's layout fits shared_buffers up to ~{count(f['current']['shared_buffers'])} "
+            f"rows and effective_cache_size up to ~{count(f['current']['effective_cache_size'])}; the recommended one up to "
+            f"~{count(f['recommended']['shared_buffers'])} and ~{count(f['recommended']['effective_cache_size'])}. "
+            f"Today: {count(r['rows'])} rows.")
+    for line in textwrap.wrap(grow, 100):
         w(f"  {line}\n")
     if best["needs_full_column"]:
         w("  Rerank reads the original column: the index shrinks, the table does not.\n")
