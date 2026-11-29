@@ -105,7 +105,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS documents_embedding_binary1024_idx
 **2. Change your search query to use the same expression.** The planner only uses an expression index when the query matches it exactly. With reranking, fetch `k × rerank` candidates from the small index, then order them with the original vectors:
 
 ```sql
-SET hnsw.ef_search = 100;                -- must be >= the number of candidates
+SET hnsw.ef_search = 200;                -- 2x the candidates: the graph misses fewer of them
 SET hnsw.iterative_scan = relaxed_order; -- pgvector 0.8+: keeps 100 candidates under a WHERE filter
 SELECT * FROM (
   SELECT * FROM documents                -- put any WHERE filter here, inside the subquery
@@ -131,7 +131,7 @@ SELECT id, title FROM (
 
 register_vector(conn)
 with conn.transaction():
-    conn.execute("SET LOCAL hnsw.ef_search = 100")
+    conn.execute("SET LOCAL hnsw.ef_search = 200")
     conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")  # pgvector 0.8+
     rows = conn.execute(SEARCH, {"q": query_embedding}).fetchall()
 ```
@@ -149,7 +149,7 @@ SELECT id, title FROM (
 ) c ORDER BY embedding <=> $1::vector(1024) LIMIT 10`;
 
 await client.query('BEGIN');
-await client.query('SET LOCAL hnsw.ef_search = 100');
+await client.query('SET LOCAL hnsw.ef_search = 200');
 await client.query('SET LOCAL hnsw.iterative_scan = relaxed_order'); // pgvector 0.8+
 const { rows } = await client.query(SEARCH, [pgvector.toSql(queryEmbedding)]);
 await client.query('COMMIT');
@@ -189,7 +189,7 @@ await client.query('COMMIT');
 - **Rerank gets harder as the table grows.** The same number of candidates covers a smaller share of the rows, so re-run pgshrink when the table has grown a few times.
 - **Fidelity is not retrieval quality.** It measures "same results as today". If today's results are wrong, they stay wrong. That is also why it needs no labels.
 - **The queries are your stored rows.** If your model embeds queries differently from documents (e5's `query:` prefix, instruction prompts), real queries may behave a little differently.
-- **HNSW adds its own approximation** on top of compression: about −1 to −2 points in our validation. Raise `hnsw.ef_search` if you need it back.
+- **HNSW adds its own approximation** on top of compression, and it grows with the table: about −1 point at 171k rows and −3 to −4 at 1M rows in our validation ([details](docs/validation.md#6-one-million-rows)). The printed SQL sets `hnsw.ef_search` to 2× the candidates, which recovers about a point. On millions of rows, raise `--target` (e.g. `--target 0.99`) so pgshrink picks a bigger rerank: ×20 kept 97.5% at 1M rows.
 - **Truncation (`subvector`) only makes sense for Matryoshka-trained models.** pgshrink measures it either way, and a large drop is the signal that your model isn't one.
 - **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes: within 3% at `m = 16`, and within 2% from `m = 8` to `m = 32` ([validation](docs/validation.md#4-other-m-values-and-ivfflat)). `m` matters a lot for binary indexes (about 2× from `m = 8` to `m = 32`), and not at all for 1024-dim `halfvec` (3 rows per page either way).
 - **It doesn't measure write cost.** In our test the binary index took about 6× more inserts and updates per second than `vector` and vacuumed 7× faster, while `halfvec` was only about 1.3× faster ([validation](docs/validation.md#5-write-cost)). `VACUUM` on HNSW stays slow with every layout, so if your table changes a lot, check it under your real write rate.

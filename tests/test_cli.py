@@ -36,7 +36,7 @@ def test_migration_keeps_m_and_iterative_scan():
     from pgshrink import measure, sql
     lay = measure.Layout("binary + rerank x10", "binary", 1024, 10)
     s = sql.migration("public", "docs", "embedding", lay, 1024, "cosine", m=32)
-    assert "WITH (m = 32);" in s and "SET hnsw.iterative_scan = relaxed_order;" in s
+    assert "WITH (m = 32);" in s and "SET hnsw.iterative_scan = relaxed_order;" in s and "SET hnsw.ef_search = 200;" in s
     s = sql.migration("public", "docs", "embedding", lay, 1024, "cosine", iterative=False)
     assert "WITH (m" not in s and "\nSET hnsw.iterative_scan" not in s
 
