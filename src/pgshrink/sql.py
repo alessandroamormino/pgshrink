@@ -16,7 +16,9 @@ def _expr(col: str, lay: Layout, full_dims: int, value: str) -> str:
     return f"binary_quantize({v})::bit({lay.dims})"
 
 
-def migration(schema: str, table: str, column: str, lay: Layout, full_dims: int, metric: str, k: int = 10) -> str:
+def migration(schema: str, table: str, column: str, lay: Layout, full_dims: int, metric: str, k: int = 10,
+              m: int = 16, iterative: bool = True) -> str:
+    """m: keep the current index's m, which the size estimate assumes. iterative: pgvector 0.8+ has hnsw.iterative_scan."""
     op, suffix = OPS[metric]
     t, c = _q((schema, table)), _q((column,))
     idx = _q((f"{table}_{column}_{lay.kind}{lay.dims}_idx",))
@@ -28,7 +30,8 @@ def migration(schema: str, table: str, column: str, lay: Layout, full_dims: int,
         ops, dist = "bit_hamming_ops", "<~>"
     lines = [
         "-- 1. Build the new index without blocking writes (test on a copy first).",
-        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {idx} ON {t} USING hnsw (({col_expr}) {ops});",
+        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {idx} ON {t} USING hnsw (({col_expr}) {ops})"
+        + (f" WITH (m = {m})" if m != 16 else "") + ";",
         "",
         "-- 2. Query through the same expression, so the planner uses the new index.",
     ]
@@ -39,8 +42,13 @@ def migration(schema: str, table: str, column: str, lay: Layout, full_dims: int,
         lines += [
             f"-- Rerank: {n} candidates from the compressed index, exact order from the original column.",
             *([f"SET hnsw.ef_search = {max(n, 40)};"] if n > 40 else []),
+            *([f"-- HNSW applies a WHERE filter after searching: iterative scan keeps going until it has {n} candidates.",
+               "SET hnsw.iterative_scan = relaxed_order;"] if iterative else
+              [f"-- HNSW applies a WHERE filter after searching, so a selective filter can leave fewer than {n} candidates",
+               "-- and lower fidelity. pgvector 0.8+ fixes this with SET hnsw.iterative_scan = relaxed_order."]),
             "SELECT * FROM (",
-            f"  SELECT * FROM {t} ORDER BY {col_expr} {dist} {q_expr} LIMIT {n}",
+            f"  SELECT * FROM {t}  -- put any WHERE filter here, inside the subquery",
+            f"  ORDER BY {col_expr} {dist} {q_expr} LIMIT {n}",
             f") candidates ORDER BY {c} {op} $1::vector({full_dims}) LIMIT {k};",
         ]
     lines += ["", "-- 3. When the new queries are live, drop the old index on the column to free its space."]

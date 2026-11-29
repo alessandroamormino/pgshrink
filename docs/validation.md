@@ -40,6 +40,25 @@ We drew 200 random rows as queries (BERNOULLI, seed 7). For each query, the exac
 
 Rerank layouts reorder a fixed number of candidates (`k × rerank`). On a 5,000-row sample, 100 candidates cover 2% of the rows; on the full 171k table they cover 0.06%. A sample would therefore overstate reranking fidelity. That is why pgshrink streams the whole column up to `--max-rows` (default 2M). `tests/test_measure.py::test_rerank_is_harder_on_more_rows` checks this effect.
 
+## 4. Other `m` values and IVFFlat
+
+pgshrink keeps your current index's `m`, so the model must hold beyond the default. We built real indexes on 20,000 rows × 1024 dims (pgvector 0.8.7; random values, since index size depends on the value size, not on the values) and compared the page count with the model:
+
+| index | real pages | estimated | error |
+|---|---|---|---|
+| `halfvec(1024)` HNSW, `m = 16` | 6668 | 6667 | −0.0% |
+| `halfvec(1024)` HNSW, `m = 32` | 6668 | 6667 | −0.0% |
+| `bit(1024)` HNSW, `m = 8` | 818 | 834 | +2.0% |
+| `bit(1024)` HNSW, `m = 16` | 1062 | 1053 | −0.8% |
+| `bit(1024)` HNSW, `m = 32` | 1547 | 1539 | −0.5% |
+| `halfvec(1024)` IVFFlat, `lists = 100` | 6735 | — | — |
+| `bit(1024)` IVFFlat, `lists = 100` | 412 | — | — |
+
+- `m` barely changes a `halfvec(1024)` index: a 2 KB row fits 3 to a page with or without the extra links. On a binary index, each link is a large share of the row, and the index almost doubles from `m = 8` to `m = 32`.
+- For the same reason, IVFFlat on `halfvec(1024)` is as large as HNSW. Dropping the graph frees no pages, and you pay for it with `probes` and with rebuilds as the data changes. On `bit` it is about 2.6× smaller than HNSW, but that index is already small.
+
+`tests/test_cli.py::test_size_model_across_m` checks the model against these numbers.
+
 ## Reproduce
 
 ```bash

@@ -12,7 +12,8 @@ PAGE, PAGE_FREE = 8192, 8168
 
 def hnsw_index_bytes(rows: int, value_bytes: int, m: int = 16) -> int:
     """Estimated pgvector HNSW index size. Rows pack whole into 8 KB pages; each costs its value plus ~98 + 12*m bytes
-    of tuple headers and layer-0 links. Fitted on real indexes (171k x 1024 dims, m=16, within 3%): a 4 KB vector
+    of tuple headers and layer-0 links. Fitted on real indexes (171k x 1024 dims, m=16, within 3%; checked at m=8..32
+    within 2%): a 4 KB vector
     fills a page alone, so halfvec shrinks the index ~3x, not 2x."""
     per_page = max(1, PAGE_FREE // (value_bytes + 98 + 12 * m))
     return -(-rows // per_page) * PAGE
@@ -82,7 +83,7 @@ def analyze(a):
     best = pick(ok)
     report = {
         "pgshrink": __version__,
-        "column": f"{col.schema}.{col.table}.{col.column}", "dims": col.dims, "rows": col.rows, "metric": metric,
+        "pgvector": col.pgvector, "column": f"{col.schema}.{col.table}.{col.column}", "dims": col.dims, "rows": col.rows, "metric": metric,
         "scanned": scanned, "full_scan": scanned >= col.rows * 0.99, "queries": len(Q), "k": a.k, "seed": a.seed, "target": a.target,
         "current": {"bytes_per_value": current, "index_bytes": hnsw[0]["bytes"] if hnsw else None,
                     "table_bytes": col.table_bytes, "indexes": col.indexes},
@@ -96,7 +97,8 @@ def analyze(a):
         report["verdict"]["current_index_bytes"] = current_index
         report["verdict"]["current_index_measured"] = bool(hnsw)
         lay = next(r["layout"] for r in rows if r["layout"].name == best["layout"])
-        report["sql"] = sql.migration(col.schema, col.table, col.column, lay, col.dims, metric, a.k)
+        report["sql"] = sql.migration(col.schema, col.table, col.column, lay, col.dims, metric, a.k, m,
+                                      col.iterative_scan)
     return report
 
 

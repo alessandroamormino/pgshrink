@@ -59,7 +59,7 @@ def test_read_only(table):
 def test_generated_sql_runs_and_matches_numpy(table, lay):
     """The printed SQL is valid, and pgvector returns what measure.py predicts (exact scan, index disabled)."""
     D = table
-    stmts = sql.migration("public", "docs", "embedding", lay, 256, "cosine", k=10)
+    stmts = sql.migration("public", "docs", "embedding", lay, 256, "cosine", k=10, m=8)
     create = next(s for s in stmts.split("\n") if s.startswith("CREATE INDEX")).replace(" CONCURRENTLY", "")  # CONCURRENTLY is fine, but slower in a test
     query = "\n".join(l for l in stmts.split("\n") if not l.startswith(("--", "CREATE", "SET")) and l.strip())
     query = query.replace("SELECT * FROM", "SELECT id FROM", 1)
@@ -67,6 +67,9 @@ def test_generated_sql_runs_and_matches_numpy(table, lay):
     with psycopg.connect(DSN, autocommit=True) as c:
         register_vector(c)
         c.execute(create)
+        for s in stmts.split("\n"):
+            if s.startswith("SET"):
+                c.execute(s)
         c.execute("SET enable_indexscan = off")  # exact scan: compare the math, not HNSW recall
         got = [[r[0] for r in c.execute(query.replace("$1", "%s"), (v,) * query.count("$1")).fetchall()] for v in qv]
     _, pred, _ = measure.neighbors([(np.arange(len(D)), D)], qv, metric="cosine", k=10)
@@ -74,3 +77,22 @@ def test_generated_sql_runs_and_matches_numpy(table, lay):
     overlap = np.mean([len(set(g) & set(w)) / 10 for g, w in zip(got, want)])
     # hamming ties are broken differently by pgvector; everything else must match
     assert overlap >= (0.9 if lay.kind == "binary" else 0.98), overlap
+
+
+def test_iterative_scan_keeps_rerank_candidates_under_a_filter(table):
+    """A selective WHERE starves the candidate subquery through HNSW; the printed SET hnsw.iterative_scan fixes it."""
+    lay = measure.Layout("binary + rerank x10", "binary", 256, 10)
+    stmts = sql.migration("public", "docs", "embedding", lay, 256, "cosine", k=10)
+    create = next(s for s in stmts.split("\n") if s.startswith("CREATE INDEX")).replace(" CONCURRENTLY", "")
+    query = "\n".join(l for l in stmts.split("\n") if not l.startswith(("--", "CREATE", "SET")) and l.strip())
+    query = query.replace("SELECT * FROM", "SELECT id FROM", 1).replace(
+        "-- put any WHERE filter here, inside the subquery", "WHERE id %% 50 = 0")  # 2% of rows (%% for psycopg)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        c.execute(create)
+        c.execute("SET enable_seqscan = off")
+        c.execute("SET hnsw.ef_search = 100")
+        run = lambda: len(c.execute(query.replace("$1", "%s"), (table[0],) * query.count("$1")).fetchall())
+        starved = run()
+        c.execute("SET hnsw.iterative_scan = relaxed_order")
+        assert starved < 10 and run() == 10, starved

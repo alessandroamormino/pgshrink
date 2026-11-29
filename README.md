@@ -103,9 +103,10 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS documents_embedding_binary1024_idx
 **2. Change your search query to use the same expression.** The planner only uses an expression index when the query matches it exactly. With reranking, fetch `k × rerank` candidates from the small index, then order them with the original vectors:
 
 ```sql
-SET hnsw.ef_search = 100;  -- must be >= the number of candidates
+SET hnsw.ef_search = 100;                -- must be >= the number of candidates
+SET hnsw.iterative_scan = relaxed_order; -- pgvector 0.8+: keeps 100 candidates under a WHERE filter
 SELECT * FROM (
-  SELECT * FROM documents
+  SELECT * FROM documents                -- put any WHERE filter here, inside the subquery
   ORDER BY binary_quantize(embedding)::bit(1024) <~> binary_quantize($1::vector(1024))::bit(1024)
   LIMIT 100
 ) candidates
@@ -129,6 +130,7 @@ SELECT id, title FROM (
 register_vector(conn)
 with conn.transaction():
     conn.execute("SET LOCAL hnsw.ef_search = 100")
+    conn.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")  # pgvector 0.8+
     rows = conn.execute(SEARCH, {"q": query_embedding}).fetchall()
 ```
 
@@ -146,9 +148,12 @@ SELECT id, title FROM (
 
 await client.query('BEGIN');
 await client.query('SET LOCAL hnsw.ef_search = 100');
+await client.query('SET LOCAL hnsw.iterative_scan = relaxed_order'); // pgvector 0.8+
 const { rows } = await client.query(SEARCH, [pgvector.toSql(queryEmbedding)]);
 await client.query('COMMIT');
 ```
+
+**Filters.** HNSW applies a `WHERE` filter *after* searching. With a selective filter (one tenant, one category), the subquery can get far fewer than 100 candidates and fidelity drops, which pgshrink can't see because it simulates exact search. Put the filter inside the subquery and, on pgvector 0.8+, set `hnsw.iterative_scan = relaxed_order` (pgshrink prints it when your server supports it): the scan keeps going until it has enough candidates, and the outer `ORDER BY` restores the exact order. The new index keeps your current index's `m`, which the size estimate assumes.
 
 **3. Check it on your traffic.** Run `EXPLAIN` on the new query and look for the new index. Then compare results against the old query for a sample of real searches.
 
@@ -184,7 +189,8 @@ await client.query('COMMIT');
 - **The queries are your stored rows.** If your model embeds queries differently from documents (e5's `query:` prefix, instruction prompts), real queries may behave a little differently.
 - **HNSW adds its own approximation** on top of compression: about −1 to −2 points in our validation. Raise `hnsw.ef_search` if you need it back.
 - **Truncation (`subvector`) only makes sense for Matryoshka-trained models.** pgshrink measures it either way, and a large drop is the signal that your model isn't one.
-- **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes (`m = 16`, within 3%). Other `m` values or index types (IVFFlat) are less precise.
+- **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes: within 3% at `m = 16`, and within 2% from `m = 8` to `m = 32` ([validation](docs/validation.md#4-other-m-values-and-ivfflat)). `m` matters a lot for binary indexes (about 2× from `m = 8` to `m = 32`), and not at all for 1024-dim `halfvec` (3 rows per page either way).
+- **It sizes HNSW indexes only.** For 1024-dim `halfvec`, an IVFFlat index came out the same size as HNSW in our tests, so it doesn't save memory there.
 - For now it supports `vector(n)` columns on pgvector 0.7+ (needed for `halfvec` and `binary_quantize`).
 
 ## Development

@@ -23,3 +23,19 @@ def test_verdict_levels():
     assert cli.verdict(1300 * MB, 70 * MB, 128 * MB, 4096 * MB)["level"] == "optional"
     v = cli.verdict(30 * 1024 * MB, 1400 * MB, 8 * 1024 * MB, 24 * 1024 * MB)
     assert v["level"] == "recommended" and v["headroom"] > 20
+
+
+def test_size_model_across_m():
+    """Real pg_relation_size pages, 20k rows x 1024 dims, pgvector 0.8 (docs/validation.md section 4)."""
+    for value_bytes, m, real_pages in [(2056, 16, 6668), (2056, 32, 6668), (136, 8, 818), (136, 16, 1062), (136, 32, 1547)]:
+        est = cli.hnsw_index_bytes(20_000, value_bytes, m) / cli.PAGE
+        assert abs(est / real_pages - 1) < 0.03, (value_bytes, m, est, real_pages)
+
+
+def test_migration_keeps_m_and_iterative_scan():
+    from pgshrink import measure, sql
+    lay = measure.Layout("binary + rerank x10", "binary", 1024, 10)
+    s = sql.migration("public", "docs", "embedding", lay, 1024, "cosine", m=32)
+    assert "WITH (m = 32);" in s and "SET hnsw.iterative_scan = relaxed_order;" in s
+    s = sql.migration("public", "docs", "embedding", lay, 1024, "cosine", iterative=False)
+    assert "WITH (m" not in s and "\nSET hnsw.iterative_scan" not in s

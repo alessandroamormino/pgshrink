@@ -21,6 +21,11 @@ class Column:
     table_bytes: int
     shared_buffers: int  # bytes, from the server settings
     effective_cache_size: int  # bytes: the admin's estimate of memory available for caching (a setting, not measured RAM)
+    pgvector: str  # extension version, e.g. "0.8.0"
+
+    @property
+    def iterative_scan(self) -> bool:
+        return tuple(int(x) for x in re.findall(r"\d+", self.pgvector)[:2]) >= (0, 8)
 
     @property
     def metric(self):
@@ -75,7 +80,9 @@ def inspect(conn, table: str, column: str) -> Column:
         cur.execute("SELECT pg_size_bytes(current_setting('shared_buffers')), "
                     "pg_size_bytes(current_setting('effective_cache_size'))")
         sb, ecs = cur.fetchone()
-    return Column(schema, name, column, int(m.group(1)), int(rows), indexes, int(table_bytes), int(sb), int(ecs))
+        cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+        version = cur.fetchone()[0]
+    return Column(schema, name, column, int(m.group(1)), int(rows), indexes, int(table_bytes), int(sb), int(ecs), version)
 
 
 def _key(ctid: str) -> int:
