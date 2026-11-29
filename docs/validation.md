@@ -59,6 +59,20 @@ pgshrink keeps your current index's `m`, so the model must hold beyond the defau
 
 `tests/test_cli.py::test_size_model_across_m` checks the model against these numbers.
 
+## 5. Write cost
+
+pgshrink predicts size and fidelity, not write speed. HNSW writes are slow in general, so we measured them separately. For each layout we copied the 171k-row table and built its index (`maintenance_work_mem = 1GB`, default `m` and `ef_construction`). Then we inserted 10,000 new rows and updated the embedding of 10,000 existing rows, one statement per row in a single transaction, and finally ran `VACUUM`. The new vectors are random unit vectors, and the numbers come from a single run on the same laptop:
+
+| layout | index | build | inserts | updates | `VACUUM` after 10k updates |
+|---|---|---|---|---|---|
+| `vector` | 1338 MB | 53 s | 134 rows/s | 112 rows/s | 429 s |
+| `halfvec` | 446 MB | 32 s | 176 rows/s | 158 rows/s | 297 s |
+| `binary_quantize` | 71 MB | 12 s | 845 rows/s | 769 rows/s | 62 s |
+
+- The binary index is about 6× faster for inserts and updates, and `VACUUM` is 7× faster. Each graph step compares 128-byte bit strings instead of 4 KB vectors, and the whole graph stays in `shared_buffers`.
+- `halfvec` helps writes much less than it helps size: inserts are only about 1.3× faster.
+- `VACUUM` on an HNSW index is the expensive part with every layout, because it repairs the neighbor links of deleted rows. If your table changes a lot, test it under your real write rate.
+
 ## Reproduce
 
 ```bash

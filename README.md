@@ -190,6 +190,7 @@ await client.query('COMMIT');
 - **HNSW adds its own approximation** on top of compression: about −1 to −2 points in our validation. Raise `hnsw.ef_search` if you need it back.
 - **Truncation (`subvector`) only makes sense for Matryoshka-trained models.** pgshrink measures it either way, and a large drop is the signal that your model isn't one.
 - **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes: within 3% at `m = 16`, and within 2% from `m = 8` to `m = 32` ([validation](docs/validation.md#4-other-m-values-and-ivfflat)). `m` matters a lot for binary indexes (about 2× from `m = 8` to `m = 32`), and not at all for 1024-dim `halfvec` (3 rows per page either way).
+- **It doesn't measure write cost.** In our test the binary index took about 6× more inserts and updates per second than `vector` and vacuumed 7× faster, while `halfvec` was only about 1.3× faster ([validation](docs/validation.md#5-write-cost)). `VACUUM` on HNSW stays slow with every layout, so if your table changes a lot, check it under your real write rate.
 - **It sizes HNSW indexes only.** For 1024-dim `halfvec`, an IVFFlat index came out the same size as HNSW in our tests, so it doesn't save memory there.
 - For now it supports `vector(n)` columns on pgvector 0.7+ (needed for `halfvec` and `binary_quantize`).
 
