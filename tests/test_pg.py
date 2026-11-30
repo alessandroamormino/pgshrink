@@ -138,7 +138,7 @@ def test_generated_sql_runs_and_matches_numpy(table, lay):
                 c.execute(s)
         c.execute("SET enable_indexscan = off")  # exact scan: compare the math, not HNSW recall
         got = [[r[0] for r in c.execute(query.replace("$1", "%s"), (v,) * query.count("$1")).fetchall()] for v in qv]
-    _, pred, _ = measure.neighbors([(np.arange(len(D)), D)], qv, metric="cosine", k=10)
+    _, pred, _, _ = measure.neighbors([(np.arange(len(D)), D)], qv, metric="cosine", k=10)
     want = pred[lay]
     overlap = np.mean([len(set(g) & set(w)) / 10 for g, w in zip(got, want)])
     # hamming ties are broken differently by pgvector; everything else must match

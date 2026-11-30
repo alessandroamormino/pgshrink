@@ -87,7 +87,7 @@ class Running:
 def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10, reranks=RERANKS):
     """chunks: iterable of (row_keys int64[n], D float32[n, d]); rows whose key equals a query's key are skipped
     for that query (a query must not find itself). Row ids are positions in the stream.
-    Returns (exact top-k ids, {layout: top-k ids}, rows scanned)."""
+    Returns (exact top-k scores, {layout: top-k ids}, {layout: exact scores of those ids}, rows scanned)."""
     Q = np.asarray(Q, np.float32)
     dim = Q.shape[1]
     q_keys = np.full(len(Q), -1, np.int64) if q_keys is None else np.asarray(q_keys, np.int64)
@@ -105,38 +105,41 @@ def neighbors(chunks, Q, q_keys=None, metric="cosine", k=10, reranks=RERANKS):
         Se = np.where(self_hit, -np.inf, scores(D, Q, metric)).astype(np.float32)
         exact.add(Se, ids)
         for m, r in half.items():
-            r.add(np.where(self_hit, -np.inf, scores(_f16(D[:, :m]), Qh[m], metric)).astype(np.float32), ids)
+            r.add(np.where(self_hit, -np.inf, scores(_f16(D[:, :m]), Qh[m], metric)).astype(np.float32), ids, Se)
         for m, r in binary.items():
             # Hamming scores are integers and tie a lot: break ties by row (lower first) so results don't depend on chunking
             hb = (Qb[m] @ _bits(D[:, :m]).T).astype(np.float64) - ids * 1e-9
             r.add(np.where(self_hit, -np.inf, hb), ids, Se)
         seen += len(D)
-    got = {}
+    got, gotx = {}, {}
     for lay in layouts(dim, reranks):
         if lay.kind == "halfvec":
-            got[lay] = half[lay.dims].i
+            got[lay], gotx[lay] = half[lay.dims].i, half[lay.dims].x
         else:
             r, n = binary[lay.dims], k * lay.rerank
             cand_i, cand_x = r.i[:, :n], r.x[:, :n]
-            got[lay] = cand_i[:, :k] if lay.rerank == 1 else np.take_along_axis(cand_i, topk(cand_x, k), 1)
-    return exact.i, got, seen
+            sel = np.tile(np.arange(k), (len(Q), 1)) if lay.rerank == 1 else topk(cand_x, k)
+            got[lay], gotx[lay] = np.take_along_axis(cand_i, sel, 1), np.take_along_axis(cand_x, sel, 1)
+    return exact.s, got, gotx, seen
 
 
 def evaluate(chunks, Q, q_keys=None, metric="cosine", k=10, seed=0, reranks=RERANKS):
     """One row per layout (fidelity mean and 95% CI) and the number of rows scanned."""
-    truth, got, seen = neighbors(chunks, Q, q_keys, metric, k, reranks)
+    truth, _, gotx, seen = neighbors(chunks, Q, q_keys, metric, k, reranks)
     rows = []
-    for lay, ids in got.items():
-        f = fidelity(truth, ids)
+    for lay, x in gotx.items():
+        f = fidelity(truth, x)
         lo, hi = bootstrap_ci(f, seed=seed)
         rows.append({"layout": lay, "fidelity": float(f.mean()), "ci": (lo, hi)})
     return rows, seen
 
 
 def fidelity(exact, approx):
-    """Per-query share of the exact top-k found in the approximate top-k."""
-    k = exact.shape[1]
-    return np.array([len(set(e) & set(a)) / k for e, a in zip(exact, approx)])
+    """Per-query share of the exact top-k found in the approximate top-k, from exact scores (higher = closer):
+    a result counts if it is as close as the k-th exact neighbor. Identical vectors tie, and the index returns
+    any of them, so another copy of the same vector is not a miss."""
+    kth = exact[:, -1:]
+    return (approx >= kth - 1e-5 * np.abs(kth) - 1e-6).sum(1) / exact.shape[1]
 
 
 def bootstrap_ci(x, n=2000, alpha=0.05, seed=0):

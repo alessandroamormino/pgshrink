@@ -77,7 +77,7 @@ flowchart LR
 1. **Queries.** About 200 random rows from your table serve as queries, and each one is excluded from its own results.
 2. **Ground truth.** pgshrink streams the whole column with `COPY ... (FORMAT BINARY)` (about 700 MB for 171k × 1024 dims, read in ~6 s locally) and computes the exact top-k for every query. It compares against the full table on purpose: a sample would make reranking look better than it is, because 100 candidates cover far more of 5,000 rows than of 1,000,000.
 3. **Layouts.** It reproduces in numpy exactly what pgvector computes (`halfvec` rounding, `subvector` truncation, `binary_quantize` signs, Hamming ranking, reranking on the original vectors). The integration tests check this against a real pgvector.
-4. **Fidelity.** For each layout, it reports the share of the true top-k found in the layout's top-k, averaged over queries, with a bootstrap 95% CI.
+4. **Fidelity.** For each layout, it reports the share of the true top-k found in the layout's top-k, averaged over queries, with a bootstrap 95% CI. A result as close as the k-th true neighbor counts as found, so another copy of a duplicated vector is not a miss.
 5. **Recommendation.** Among the layouts whose *lower* CI bound reaches `--target` (default 95%), sizes within 25% of the smallest count as equal, and the one with the least rerank work wins. This avoids trading fidelity and twice the rerank cost for a few MB.
 6. **Verdict.** It compares today's index with the server's `shared_buffers` and `effective_cache_size`:
 

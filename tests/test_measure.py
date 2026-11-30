@@ -15,8 +15,9 @@ def data(n=3000, q=200, d=256, seed=0):
 @pytest.mark.parametrize("metric", measure.METRICS)
 def test_exact_layout_matches_itself(metric):
     D, Q = data()
-    e = measure.topk(measure.scores(D, Q, metric), 10)
-    assert measure.fidelity(e, e).mean() == 1.0
+    S = measure.scores(D, Q, metric)
+    x = np.take_along_axis(S, measure.topk(S, 10), 1)
+    assert measure.fidelity(x, x).mean() == 1.0
 
 
 def test_l2_scores_rank_like_distance():
@@ -85,3 +86,12 @@ def test_custom_rerank_factors():
     D, Q = data()
     rows = run(D, Q, reranks=(20,))
     assert rows["binary + rerank x20"]["fidelity"] >= rows["binary, no rerank"]["fidelity"]
+
+
+def test_duplicate_vectors_are_not_misses():
+    """Copies of a vector tie on distance and the index returns any of them: picking another copy is not a miss."""
+    D, Q = data()
+    rng = np.random.default_rng(1)
+    dup = np.concatenate([D, D[rng.integers(0, len(D), 4000)]])  # 57% of rows are copies, like a real report
+    assert run(dup, Q)["halfvec"]["fidelity"] > 0.99  # was 0.96: copies were scored by row id
+    # rerank does lose here, and that is real: copies fill the candidate LIMIT, as they do in pgvector
