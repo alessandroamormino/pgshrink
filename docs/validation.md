@@ -106,6 +106,33 @@ We repeated the test at a larger scale on [dbpedia-entities-openai-1M](https://h
 - `m = 8` makes the index 20% smaller and loses 2–4 points: not worth it.
 - IVFFlat on `bit` is 2.3× smaller than HNSW and reaches 96–97%, but it is slower, and its latency grows with `probes` and with the table size. On 171k rows, `lists = 171` with `probes = 40` gave 98.2% at 6.3 ms. It suits a server short on RAM that can accept 15–30 ms per search. pgshrink sizes and recommends HNSW only.
 
+## 7. Which rows the index holds
+
+The size model counts index entries, and a table's row count can overstate them in two ways. We measured both on copies of the TREC-COVID table, building every index for real.
+
+**Partial index.** A copy of the table with an HNSW index `WHERE featured`, true for 42,833 of the 171,332 rows. pgshrink 0.4.0 sized, sampled and searched the whole table, and printed a `CREATE INDEX` without the `WHERE`:
+
+| | 0.4.0 | 0.4.1 | real |
+|---|---|---|---|
+| rows counted | 171,332 | 42,833 | 42,833 |
+| `halfvec` index | 446 MB (+300%) | 111.5 MB | 111.6 MB |
+| `binary` + rerank ×10 index | 70.5 MB (+296%) | 17.6 MB (−1%) | 17.8 MB |
+| headroom | 4.7× | 19.0× | 18.8× (334.6 → 17.8 MB) |
+| fidelity, `binary` + rerank ×10 | 98.9% (whole table) | 98.5% (indexed rows) | |
+| printed `CREATE INDEX` | all rows | `WHERE featured` | |
+
+pgshrink 0.4.1 reads the predicate from `pg_index`, counts, samples and searches only the rows it covers, and keeps it in the printed index and queries. The 0.4.0 SQL would have replaced a 43k-row index with a 171k-row one. If the vector indexes on the column cover different rows, it stops instead of guessing.
+
+**Duplicate vectors.** pgvector's HNSW stores each distinct vector once, with up to 10 rows per entry. We copied 4,400 distinct documents up to 10,000 rows. The real `vector` index is 34.5 MB, which the model gives for 4,400 entries (34.4 MB), not for 10,000 (78 MB):
+
+| layout | 0.4.0 | 0.4.1 | real |
+|---|---|---|---|
+| `halfvec` | 26.0 MB (+126%) | 11.5 MB | 11.5 MB |
+| `binary` + rerank ×10 | 4.1 MB (+128%) | 1.8 MB | 1.8 MB |
+| headroom | 8.4× | 19.1× | 19.2× |
+
+pgshrink 0.4.1 hashes every vector while streaming the column and sizes the index on the distinct ones. On the original table, 29 of the 171,332 vectors are duplicates, and the estimates move by 0.1 MB. With `--max-rows`, duplicates in the rows left out are not seen, so the estimate errs on the large side.
+
 ## Reproduce
 
 ```bash

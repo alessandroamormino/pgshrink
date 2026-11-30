@@ -70,6 +70,52 @@ def test_null_vectors_are_not_counted():
     assert abs(est / r["current"]["index_bytes"] - 1) < 0.05
 
 
+def test_duplicate_vectors_are_indexed_once():
+    """A table where rows share vectors: pgvector's HNSW stores each distinct vector once, so size by those."""
+    D, _ = data(n=800, q=0, d=256)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        c.execute("DROP TABLE IF EXISTS docs_dups")
+        c.execute("CREATE TABLE docs_dups (id bigint PRIMARY KEY, embedding vector(256))")
+        with c.cursor().copy("COPY docs_dups (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int8", "vector"])
+            for i in range(2000):
+                cp.write_row((i, D[i % 800]))
+        c.execute("CREATE INDEX ON docs_dups USING hnsw (embedding vector_cosine_ops)")
+        c.execute("ANALYZE docs_dups")
+    r = cli.analyze(argparse.Namespace(dsn=DSN, table="docs_dups", column="embedding", metric=None,
+                                       max_rows=2_000_000, queries=200, k=10, target=0.95, seed=0, rerank=(4, 10)))
+    assert r["rows"] == 2000 and r["index_nodes"] == 800
+    est = cli.hnsw_index_bytes(r["index_nodes"], r["current"]["bytes_per_value"])
+    assert abs(est / r["current"]["index_bytes"] - 1) < 0.05
+
+
+def test_partial_index_sizes_and_rebuilds_its_own_rows():
+    """CREATE INDEX ... WHERE tenant = 1 holds a quarter of the table: size that, and keep the WHERE in the SQL."""
+    D, _ = data(n=4000, q=0, d=256)
+    with psycopg.connect(DSN, autocommit=True) as c:
+        register_vector(c)
+        c.execute("DROP TABLE IF EXISTS docs_partial")
+        c.execute("CREATE TABLE docs_partial (id bigint PRIMARY KEY, tenant int, embedding vector(256))")
+        with c.cursor().copy("COPY docs_partial (id, tenant, embedding) FROM STDIN WITH (FORMAT BINARY)") as cp:
+            cp.set_types(["int8", "int4", "vector"])
+            for i, v in enumerate(D):
+                cp.write_row((i, i % 4, v))
+        c.execute("CREATE INDEX ON docs_partial USING hnsw (embedding vector_cosine_ops) WHERE tenant = 1")
+        c.execute("ANALYZE docs_partial")
+    args = argparse.Namespace(dsn=DSN, table="docs_partial", column="embedding", metric=None, max_rows=2_000_000,
+                              queries=200, k=10, target=0.95, seed=0, rerank=(4, 10))
+    r = cli.analyze(args)
+    assert r["where"] == "(tenant = 1)" and r["rows"] == 1000 and r["scanned"] == 1000
+    est = cli.hnsw_index_bytes(r["index_nodes"], r["current"]["bytes_per_value"])
+    assert abs(est / r["current"]["index_bytes"] - 1) < 0.05
+    assert "WHERE (tenant = 1);" in r["sql"]
+    with psycopg.connect(DSN, autocommit=True) as c:  # a second index over other rows: refuse, don't guess
+        c.execute("CREATE INDEX docs_partial_all ON docs_partial USING hnsw (embedding vector_cosine_ops)")
+    with pytest.raises(SystemExit, match="cover different rows"):
+        cli.analyze(args)
+
+
 def test_read_only(table):
     with cli.db.connect(DSN) as c, pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
         c.execute("CREATE TABLE should_fail (x int)")

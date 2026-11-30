@@ -179,7 +179,7 @@ await client.query('COMMIT');
 ## Safety
 
 - Every transaction is opened with `default_transaction_read_only = on`, and a test checks that writes fail.
-- It reads the vector column and `ctid`, plus catalog metadata: column type, row estimate, index names and sizes. It reads no other columns.
+- It reads the vector column and `ctid`, plus catalog metadata: column type, row estimate, index names, sizes and predicates. It reads no other columns, except those in a partial index's `WHERE`, which it uses as a filter.
 - It writes nothing to disk and never logs the connection string.
 - `statement_timeout` defaults to 5 minutes.
 - On a managed database, scanning the column costs one sequential read of it. Run it against a replica if you can.
@@ -191,7 +191,8 @@ await client.query('COMMIT');
 - **The queries are your stored rows.** If your model embeds queries differently from documents (e5's `query:` prefix, instruction prompts), real queries may behave a little differently.
 - **HNSW adds its own approximation** on top of compression, and it grows with the table: about −1 point at 171k rows and −3 to −4 at 1M rows in our validation ([details](docs/validation.md#6-one-million-rows)). The printed SQL sets `hnsw.ef_search` to 2× the candidates, which recovers about a point. On millions of rows, raise `--target` (e.g. `--target 0.99`) so pgshrink picks a bigger rerank: ×20 kept 97.5% at 1M rows.
 - **Truncation (`subvector`) only makes sense for Matryoshka-trained models.** pgshrink measures it either way, and a large drop is the signal that your model isn't one.
-- **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes: within 3% at `m = 16`, and within 2% from `m = 8` to `m = 32` ([validation](docs/validation.md#4-other-m-values-and-ivfflat)). `m` matters a lot for binary indexes (about 2× from `m = 8` to `m = 32`), and not at all for 1024-dim `halfvec` (3 rows per page either way).
+- **The index size is an estimate** from a page-packing model fitted on real pgvector HNSW indexes: within 3% at `m = 16`, and within 2% from `m = 8` to `m = 32` ([validation](docs/validation.md#4-other-m-values-and-ivfflat)). `m` matters a lot for binary indexes (about 2× from `m = 8` to `m = 32`), and not at all for 1024-dim `halfvec` (3 rows per page either way). It counts what the index holds: rows with a vector, only those matching a partial index's `WHERE`, and identical vectors once ([validation](docs/validation.md#7-which-rows-the-index-holds)).
+- **One row set per run.** If the vector indexes on the column cover different rows (say, one partial index per tenant), pgshrink stops instead of guessing.
 - **It doesn't measure write cost.** In our test the binary index took about 6× more inserts and updates per second than `vector` and vacuumed 7× faster, while `halfvec` was only about 1.3× faster ([validation](docs/validation.md#5-write-cost)). `VACUUM` on HNSW stays slow with every layout, so if your table changes a lot, check it under your real write rate.
 - **It sizes HNSW indexes only.** For 1024-dim `halfvec`, an IVFFlat index came out the same size as HNSW in our tests, so it doesn't save memory there.
 - For now it supports `vector(n)` columns on pgvector 0.7+ (needed for `halfvec` and `binary_quantize`).

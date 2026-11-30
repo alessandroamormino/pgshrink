@@ -16,12 +16,13 @@ class Column:
     table: str
     column: str
     dims: int
-    rows: int
-    indexes: list  # [{"name", "method", "opclass", "bytes", "m"}]
+    rows: int  # rows the index covers: with a vector, and matching `where` for a partial index
+    indexes: list  # [{"name", "method", "opclass", "bytes", "m", "where"}]
     table_bytes: int
     shared_buffers: int  # bytes, from the server settings
     effective_cache_size: int  # bytes: the admin's estimate of memory available for caching (a setting, not measured RAM)
     pgvector: str  # extension version, e.g. "0.8.0"
+    where: str | None = None  # the vector indexes' partial-index predicate, as Postgres prints it
 
     @property
     def iterative_scan(self) -> bool:
@@ -64,31 +65,42 @@ def inspect(conn, table: str, column: str) -> Column:
         cur.execute("SELECT GREATEST(reltuples, 0)::bigint, pg_table_size(to_regclass(%s)) FROM pg_class WHERE oid = to_regclass(%s)",
                     (ident, ident))
         rows, table_bytes = cur.fetchone()
-        # rows with a NULL vector are not indexed: count only rows that have one
-        if rows == 0:  # never analyzed: count once
-            cur.execute(sql.SQL("SELECT count({}) FROM {}").format(sql.Identifier(column), sql.Identifier(schema, name)))
-            rows = cur.fetchone()[0]
-        else:
-            cur.execute("SELECT null_frac FROM pg_stats WHERE schemaname = %s AND tablename = %s AND attname = %s "
-                        "ORDER BY inherited LIMIT 1", (schema, name, column))
-            nf = cur.fetchone()
-            rows = round(rows * (1 - nf[0])) if nf else rows
         cur.execute(
             "SELECT i.relname, am.amname, opc.opcname, pg_relation_size(i.oid), "
-            "COALESCE((SELECT split_part(o, '=', 2)::int FROM unnest(i.reloptions) o WHERE o LIKE 'm=%%'), 16) "
+            "COALESCE((SELECT split_part(o, '=', 2)::int FROM unnest(i.reloptions) o WHERE o LIKE 'm=%%'), 16), "
+            "pg_get_expr(x.indpred, x.indrelid) "
             "FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam "
             "JOIN pg_opclass opc ON opc.oid = x.indclass[0] "
             "JOIN pg_attribute a ON a.attrelid = x.indrelid AND a.attnum = x.indkey[0] "
             "WHERE x.indrelid = to_regclass(%s) AND a.attname = %s",
             (ident, column),
         )
-        indexes = [dict(zip(("name", "method", "opclass", "bytes", "m"), r)) for r in cur.fetchall()]
+        indexes = [dict(zip(("name", "method", "opclass", "bytes", "m", "where"), r)) for r in cur.fetchall()]
+        # a partial index covers only the rows matching its WHERE: size, sample and rebuild that same set
+        preds = {i["where"] for i in indexes}
+        if len(preds) > 1:
+            raise SystemExit(f"the vector indexes on {rel}.{column} cover different rows "
+                             f"({', '.join(sorted(p or 'all rows' for p in preds))}): pgshrink sizes one row set; "
+                             "this is not supported yet")
+        where = preds.pop() if preds else None
+        # rows with a NULL vector are not indexed: count only rows that have one
+        if rows == 0 or where:  # never analyzed, or partial: count once
+            # exact count, a full scan for a partial index; estimate from the sample if that's too slow
+            cur.execute(sql.SQL("SELECT count({}) FROM {} WHERE {}").format(
+                sql.Identifier(column), sql.Identifier(schema, name), sql.SQL(where or "true")))
+            rows = cur.fetchone()[0]
+        else:
+            cur.execute("SELECT null_frac FROM pg_stats WHERE schemaname = %s AND tablename = %s AND attname = %s "
+                        "ORDER BY inherited LIMIT 1", (schema, name, column))
+            nf = cur.fetchone()
+            rows = round(rows * (1 - nf[0])) if nf else rows
         cur.execute("SELECT pg_size_bytes(current_setting('shared_buffers')), "
                     "pg_size_bytes(current_setting('effective_cache_size'))")
         sb, ecs = cur.fetchone()
         cur.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
         version = cur.fetchone()[0]
-    return Column(schema, name, column, int(m.group(1)), int(rows), indexes, int(table_bytes), int(sb), int(ecs), version)
+    return Column(schema, name, column, int(m.group(1)), int(rows), indexes, int(table_bytes), int(sb), int(ecs), version,
+                  where)
 
 
 def _key(ctid: str) -> int:
@@ -103,11 +115,17 @@ def _from(col: Column, pct: float | None, seed: int):
     return sql.SQL("{} TABLESAMPLE BERNOULLI ({}) REPEATABLE ({})").format(t, sql.Literal(pct), sql.Literal(seed))
 
 
+def _rows(col: Column):
+    """Rows the index covers. The predicate is catalog text (pg_get_expr), run in a read-only transaction."""
+    c = sql.Identifier(col.column)
+    return sql.SQL("{} IS NOT NULL AND ({})").format(c, sql.SQL(col.where)) if col.where else sql.SQL("{} IS NOT NULL").format(c)
+
+
 def queries(conn, col: Column, n: int, seed: int = 0):
     """About n random rows used as queries: (row keys from ctid, vectors). Same rows on every run with the same seed."""
     pct = min(100.0, 100.0 * n * 1.5 / max(col.rows, 1))
-    q = sql.SQL("SELECT ctid::text, {c} FROM {f} WHERE {c} IS NOT NULL LIMIT {n}").format(
-        c=sql.Identifier(col.column), f=_from(col, pct, seed + 1), n=sql.Literal(n))
+    q = sql.SQL("SELECT ctid::text, {c} FROM {f} WHERE {w} LIMIT {n}").format(
+        c=sql.Identifier(col.column), f=_from(col, pct, seed + 1), w=_rows(col), n=sql.Literal(n))
     with conn.cursor() as cur:
         rows = cur.execute(q).fetchall()
     if not rows:
@@ -123,8 +141,8 @@ def stream(conn, col: Column, max_rows: int, seed: int = 0, chunk_rows: int = 50
     rec = np.dtype([("nf", ">i2"), ("l1", ">i4"), ("blk", ">u4"), ("off", ">u2"),
                     ("l2", ">i4"), ("dim", ">i2"), ("unused", ">i2"), ("v", ">f4", (d,))])
     pct = None if col.rows <= max_rows else 100.0 * max_rows / col.rows
-    q = sql.SQL("COPY (SELECT ctid, {c} FROM {f} WHERE {c} IS NOT NULL) TO STDOUT (FORMAT BINARY)").format(
-        c=sql.Identifier(col.column), f=_from(col, pct, seed))
+    q = sql.SQL("COPY (SELECT ctid, {c} FROM {f} WHERE {w}) TO STDOUT (FORMAT BINARY)").format(
+        c=sql.Identifier(col.column), f=_from(col, pct, seed), w=_rows(col))
     buf, header = bytearray(), True
     want = rec.itemsize * chunk_rows
     with conn.cursor() as cur, cur.copy(q) as cp:

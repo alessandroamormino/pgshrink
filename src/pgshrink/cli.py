@@ -5,6 +5,8 @@ import sys
 import textwrap
 import time
 
+import numpy as np
+
 from . import __version__, db, measure, sql
 
 PAGE, PAGE_FREE = 8192, 8168
@@ -25,6 +27,14 @@ def rows_per_page(value_bytes: int, m: int = 16) -> int:
 def rows_fitting(limit_bytes: int, value_bytes: int, m: int = 16) -> int:
     """Most rows whose estimated HNSW index stays within limit_bytes. Size only: rerank fidelity drops as rows grow."""
     return limit_bytes // PAGE * rows_per_page(value_bytes, m)
+
+
+def hnsw_nodes(hashes) -> int:
+    """pgvector's HNSW stores identical vectors once, up to 10 rows per node: the index holds nodes, not rows."""
+    if not hashes:
+        return 0
+    _, counts = np.unique(np.concatenate(hashes), return_counts=True)
+    return int((-(-counts // 10)).sum())
 
 
 def pick(ok: list) -> dict | None:
@@ -78,8 +88,18 @@ def analyze(a):
         if metric is None:
             raise SystemExit("no single vector index tells the distance: pass --metric cosine|ip|l2")
         q_keys, Q = db.queries(conn, col, a.queries, a.seed)
-        rows, scanned = measure.evaluate(db.stream(conn, col, a.max_rows, a.seed), Q, q_keys, metric, a.k, a.seed,
-                                         a.rerank)
+        R = np.random.default_rng(0).integers(1, 2**63, col.dims, dtype=np.uint64) | np.uint64(1)
+        hashes = []
+
+        def hashed(chunks):  # one 64-bit hash per vector, to count the distinct ones the index stores
+            for keys, X in chunks:
+                hashes.append(X.view(np.uint32).astype(np.uint64) @ R)
+                yield keys, X
+
+        rows, scanned = measure.evaluate(hashed(db.stream(conn, col, a.max_rows, a.seed)), Q, q_keys, metric, a.k,
+                                         a.seed, a.rerank)
+    # on a --max-rows subset, duplicates are undercounted, so sizes err on the large side
+    nodes = min(col.rows, round(col.rows * hnsw_nodes(hashes) / max(scanned, 1)))
 
     current = 8 + 4 * col.dims
     hnsw = [i for i in col.indexes if i["method"] == "hnsw"]
@@ -90,7 +110,7 @@ def analyze(a):
         out.append({
             "layout": lay.name, "kind": lay.kind, "dims": lay.dims, "rerank": lay.rerank,
             "bytes_per_value": lay.payload_bytes(),
-            "index_bytes_est": hnsw_index_bytes(col.rows, lay.payload_bytes(), m),
+            "index_bytes_est": hnsw_index_bytes(nodes, lay.payload_bytes(), m),
             "fidelity": round(r["fidelity"], 4), "ci95": [round(x, 4) for x in r["ci"]],
             "needs_full_column": lay.rerank > 1,
         })
@@ -98,7 +118,7 @@ def analyze(a):
     best = pick(ok)
     report = {
         "pgshrink": __version__,
-        "pgvector": col.pgvector, "column": f"{col.schema}.{col.table}.{col.column}", "dims": col.dims, "rows": col.rows, "metric": metric,
+        "pgvector": col.pgvector, "column": f"{col.schema}.{col.table}.{col.column}", "dims": col.dims, "rows": col.rows, "where": col.where, "index_nodes": nodes, "metric": metric,
         "scanned": scanned, "full_scan": scanned >= col.rows * 0.99, "queries": len(Q), "k": a.k, "seed": a.seed, "target": a.target,
         "current": {"bytes_per_value": current, "index_bytes": hnsw[0]["bytes"] if hnsw else None,
                     "table_bytes": col.table_bytes, "indexes": col.indexes},
@@ -107,17 +127,17 @@ def analyze(a):
         "seconds": round(time.time() - t0, 1),
     }
     if best:
-        current_index = hnsw[0]["bytes"] if hnsw else hnsw_index_bytes(col.rows, current, m)
+        current_index = hnsw[0]["bytes"] if hnsw else hnsw_index_bytes(nodes, current, m)
         report["verdict"] = verdict(current_index, best["index_bytes_est"], col.shared_buffers, col.effective_cache_size)
         report["verdict"]["current_index_bytes"] = current_index
         report["verdict"]["current_index_measured"] = bool(hnsw)
         report["verdict"]["fits_up_to_rows"] = {
-            name: {"shared_buffers": rows_fitting(col.shared_buffers, vb, m),
-                   "effective_cache_size": rows_fitting(col.effective_cache_size, vb, m)}
+            name: {"shared_buffers": rows_fitting(col.shared_buffers, vb, m) * col.rows // max(nodes, 1),
+                   "effective_cache_size": rows_fitting(col.effective_cache_size, vb, m) * col.rows // max(nodes, 1)}
             for name, vb in (("current", current), ("recommended", best["bytes_per_value"]))}
         lay = next(r["layout"] for r in rows if r["layout"].name == best["layout"])
         report["sql"] = sql.migration(col.schema, col.table, col.column, lay, col.dims, metric, a.k, m,
-                                      col.iterative_scan)
+                                      col.iterative_scan, col.where)
     return report
 
 
@@ -125,7 +145,12 @@ def print_report(r, out=sys.stdout):
     w = out.write
     cur = r["current"]
     w(f"\n{r['column']}  vector({r['dims']}), {r['rows']:,} rows with a vector, {r['metric']} distance\n")
+    if r["where"]:
+        w(f"partial index: only rows WHERE {r['where']} are counted, sampled and indexed\n")
     w(f"{r['queries']} sampled queries vs exact search over {r['scanned']:,} rows, top-{r['k']}  ({r['seconds']} s)\n")
+    if r["index_nodes"] < r["rows"] * 0.98:
+        w(f"note: {r['rows']:,} rows hold {r['index_nodes']:,} distinct vectors; pgvector indexes identical vectors once,"
+          " so sizes count those\n")
     if not r["full_scan"]:
         w(f"note: only {r['scanned']:,} of {r['rows']:,} rows were scanned (--max-rows); rerank results are optimistic\n")
     w("\n")
